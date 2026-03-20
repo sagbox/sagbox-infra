@@ -1,0 +1,118 @@
+# docker-compose.yml
+# Starts all infrastructure dependencies for local development.
+#
+# Usage:
+#   docker-compose up -d          → start all services in background
+#   docker-compose down            → stop all services
+#   docker-compose down -v         → stop + delete all data volumes (fresh start)
+#   docker-compose logs -f redis   → tail logs for a specific service
+#
+# Each service here maps a port to localhost so Spring Boot apps
+# running on your machine (outside Docker) can connect.
+
+services:
+
+  # ── PostgreSQL ───────────────────────────────────────────────────
+  # Primary database. All microservices share this PostgreSQL instance
+  # but each owns its own SCHEMA (sagbox_auth, sagbox_payment, etc.)
+  # This is the "database-per-service" pattern at the schema level.
+  postgres:
+    image: postgres:16-alpine
+    container_name: sagbox-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: sagbox
+      POSTGRES_PASSWORD: sagbox123
+      POSTGRES_DB: sagbox
+    volumes:
+      # Persist data between restarts. Without this, data is lost on `docker-compose down`.
+      - postgres-data:/var/lib/postgresql/data
+      # Init script creates schemas for each service on first startup.
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sagbox"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ────────────────────────────────────────────────────────
+  # In-memory cache + pub/sub.
+  # Used for: JWT blacklist, URL shortener cache, chat pub/sub,
+  # rate limiting counters, session data.
+  redis:
+    image: redis:7-alpine
+    container_name: sagbox-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── RabbitMQ ─────────────────────────────────────────────────────
+  # Message broker for async inter-service communication.
+  # Services publish domain events (e.g., "user.registered") to topic exchanges.
+  # Consumers bind queues to routing keys they care about.
+  #
+  # Port 5672  = AMQP protocol (what Spring AMQP connects to)
+  # Port 15672 = Management UI (open http://localhost:15672 in browser)
+  #              Login: sagbox / sagbox123
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: sagbox-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: sagbox
+      RABBITMQ_DEFAULT_PASS: sagbox123
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_running"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ── MinIO ────────────────────────────────────────────────────────
+  # S3-compatible object storage for local development.
+  # In production, this is replaced by AWS S3.
+  # The same S3 SDK code works with both — just change the endpoint URL.
+  #
+  # Port 9000 = S3 API (what your code connects to)
+  # Port 9001 = Console UI (open http://localhost:9001 in browser)
+  #             Login: sagbox / sagbox123
+  minio:
+    image: minio/minio
+    container_name: sagbox-minio
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: sagbox
+      MINIO_ROOT_PASSWORD: sagbox123
+    volumes:
+      - minio-data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+# Named volumes — Docker manages these automatically.
+# Data persists across `docker-compose down` / `docker-compose up`.
+# Use `docker-compose down -v` to wipe everything for a fresh start.
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  minio-data:
